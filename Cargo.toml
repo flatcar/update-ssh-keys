@@ -13,6 +13,7 @@ edition = "2021"
 
 [dependencies]
 fs2 = "0.4"
+libc = "0.2"
 # Public dependencies, exposed through library API.
 error-chain = { version = "0.12", default-features = false }
 clap = { version = "4.4.6", features = ["cargo", "string", "wrap_help"] }

@@ -29,6 +29,7 @@
 #[macro_use]
 extern crate error_chain;
 extern crate fs2;
+extern crate libc;
 extern crate openssh_keys;
 extern crate uzers;
 
@@ -61,11 +62,13 @@ use errors::*;
 use fs2::FileExt;
 use openssh_keys::PublicKey;
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use uzers::os::unix::UserExt;
-use uzers::{switch, User};
+use uzers::{gid_t, switch, uid_t, User};
 
 const SSH_DIR: &str = ".ssh";
 const AUTHORIZED_KEYS_DIR: &str = "authorized_keys.d";
@@ -104,9 +107,84 @@ fn stage_file<P: AsRef<Path>>(ssh_dir: P) -> PathBuf {
     ssh_dir.as_ref().join(STAGE_FILE)
 }
 
-fn switch_user(user: &User) -> Result<switch::SwitchUserGuard> {
-    switch::switch_user_group(user.uid(), user.primary_group_id())
-        .chain_err(|| "failed to switch user/group")
+/// Guard returned from `switch_user`. Dropping it restores the effective
+/// uid and gid and the supplementary groups the process had before.
+struct SwitchUserGuard {
+    uid: uid_t,
+    gid: gid_t,
+    /// The supplementary groups to restore, if they were replaced.
+    groups: Option<Vec<gid_t>>,
+}
+
+impl Drop for SwitchUserGuard {
+    fn drop(&mut self) {
+        // the original uid comes first, it is needed to change the rest
+        switch::set_effective_uid(self.uid).expect("failed to restore effective uid");
+        switch::set_effective_gid(self.gid).expect("failed to restore effective gid");
+        if let Some(groups) = &self.groups {
+            set_groups(groups).expect("failed to restore supplementary groups");
+        }
+    }
+}
+
+/// `get_groups` returns the supplementary groups of the process.
+fn get_groups() -> io::Result<Vec<gid_t>> {
+    let len = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut groups: Vec<gid_t> = vec![0; len as usize];
+    let len = unsafe { libc::getgroups(len, groups.as_mut_ptr()) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    groups.truncate(len as usize);
+    Ok(groups)
+}
+
+/// `set_groups` replaces the supplementary groups of the process.
+fn set_groups(groups: &[gid_t]) -> io::Result<()> {
+    match unsafe { libc::setgroups(groups.len() as _, groups.as_ptr()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `init_groups` replaces the supplementary groups of the process with the
+/// groups of the given user.
+fn init_groups(user: &User) -> io::Result<()> {
+    let name = CString::new(user.name().as_bytes())?;
+    match unsafe { libc::initgroups(name.as_ptr(), user.primary_group_id() as _) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// `switch_user` sets the effective uid and gid of the process to the ones
+/// of the given user until the returned guard is dropped. If that changes the
+/// uid, the supplementary groups are replaced with the groups of the user as
+/// well, so that file access is checked against the user alone and not
+/// against the groups of the caller. A process that already runs as the user
+/// keeps its groups.
+fn switch_user(user: &User) -> Result<SwitchUserGuard> {
+    let mut guard = SwitchUserGuard {
+        uid: uzers::get_effective_uid(),
+        gid: uzers::get_effective_gid(),
+        groups: None,
+    };
+
+    if guard.uid != user.uid() {
+        let groups = get_groups().chain_err(|| "failed to switch user/group")?;
+        init_groups(user).chain_err(|| "failed to switch user/group")?;
+        guard.groups = Some(groups);
+    }
+    // the group is switched before the user, as the user may not be allowed
+    // to do it
+    switch::set_effective_gid(user.primary_group_id())
+        .chain_err(|| "failed to switch user/group")?;
+    switch::set_effective_uid(user.uid()).chain_err(|| "failed to switch user/group")?;
+
+    Ok(guard)
 }
 
 #[derive(Debug)]
@@ -585,5 +663,65 @@ impl AuthorizedKeys {
             },
         );
         vec![]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    // the tests below look at process-wide credentials, don't run them
+    // concurrently
+    static CREDENTIALS: Mutex<()> = Mutex::new(());
+
+    fn lock_credentials() -> MutexGuard<'static, ()> {
+        CREDENTIALS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sorted_gids(groups: &[uzers::Group]) -> Vec<gid_t> {
+        let mut gids: Vec<gid_t> = groups.iter().map(|group| group.gid()).collect();
+        gids.sort_unstable();
+        gids
+    }
+
+    fn process_groups() -> Vec<gid_t> {
+        sorted_gids(&uzers::group_access_list().expect("failed to get process groups"))
+    }
+
+    #[test]
+    fn test_switch_to_same_user_keeps_groups() {
+        let _lock = lock_credentials();
+        // the process as it runs now: its effective gid need not be the
+        // primary group of its user
+        let uid = uzers::get_effective_uid();
+        let gid = uzers::get_effective_gid();
+        let user = User::new(uid, "self", gid);
+        let before = process_groups();
+        {
+            let _guard = switch_user(&user).expect("failed to switch user");
+            assert_eq!(process_groups(), before);
+        }
+        assert_eq!(process_groups(), before);
+    }
+
+    #[test]
+    #[ignore = "needs root, run with: cargo test -- --ignored"]
+    fn test_switch_to_other_user_sets_groups() {
+        let _lock = lock_credentials();
+        let user = uzers::get_user_by_name("nobody").expect("no user 'nobody'");
+        let user_groups = sorted_gids(&user.groups().expect("failed to get user groups"));
+        let uid = uzers::get_effective_uid();
+        let gid = uzers::get_effective_gid();
+        let before = process_groups();
+        {
+            let _guard = switch_user(&user).expect("failed to switch user");
+            assert_eq!(uzers::get_effective_uid(), user.uid());
+            assert_eq!(uzers::get_effective_gid(), user.primary_group_id());
+            assert_eq!(process_groups(), user_groups);
+        }
+        assert_eq!(uzers::get_effective_uid(), uid);
+        assert_eq!(uzers::get_effective_gid(), gid);
+        assert_eq!(process_groups(), before);
     }
 }
